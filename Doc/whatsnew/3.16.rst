@@ -1169,9 +1169,10 @@ base64 and binascii
 -------------------
 
 * Base64 encoding and decoding with the standard alphabet use SSSE3
-  instructions on x86-64 CPUs that support them (everything since 2014).
+  instructions on x86-64 CPUs that support them (everything since 2014),
+  and AVX2 instructions where available.
   For inputs of 64 KiB, :func:`base64.b64encode` and :func:`base64.b64decode`
-  are about 4 times faster.
+  are about 4 times faster with SSSE3 and about 8 times faster with AVX2.
   :func:`base64.urlsafe_b64encode` and encoding with *altchars* get the same
   speedup.
   (Contributed by Gregory P. Smith in :gh:`124951`.)

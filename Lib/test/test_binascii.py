@@ -496,7 +496,7 @@ class BinASCIITest(unittest.TestCase):
         # Every byte outside the alphabet in every position of a block.
         invalid = bytes(set(range(256)) - set(binascii.BASE64_ALPHABET)
                         - set(b'='))
-        for i in range(64, 80):
+        for i in range(64, 96):
             for c in invalid:
                 bad = self.type2test(encoded[:i] + bytes([c]) + encoded[i:])
                 self.assertEqual(binascii.a2b_base64(bad), raw[:150])

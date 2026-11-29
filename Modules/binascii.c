@@ -65,11 +65,11 @@
 #endif
 #if (defined(__x86_64__) && defined(__GNUC__)) \
     || (defined(_M_X64) && !defined(_M_ARM64EC))
-#  include <tmmintrin.h>          // SSSE3 intrinsics
+#  include <immintrin.h>          // SSSE3 and AVX2 intrinsics
 #  ifdef _MSC_VER
 #    include <intrin.h>           // __cpuid()
 #  endif
-#  define BASE64_HAVE_SSSE3 1
+#  define BASE64_HAVE_X86_SIMD 1
 #endif
 
 typedef struct binascii_state {
@@ -135,58 +135,146 @@ base64_encode_trio(const unsigned char *in, unsigned char *out,
     out[3] = table[combined & 0x3f];
 }
 
-#ifdef BASE64_HAVE_SSSE3
+#ifdef BASE64_HAVE_X86_SIMD
 /*
- * SSSE3 base64 kernels for x86-64.  The decoder handles the standard
- * alphabet only.  The encoder takes any alphabet whose first 62 characters
- * are the standard ones, which includes the URL-safe alphabet.
+ * SSSE3 and AVX2 base64 kernels for x86-64.  The decoders handle the
+ * standard alphabet only.  The encoders take any alphabet whose first 62
+ * characters are the standard ones, which includes the URL-safe alphabet.
  *
  * PSHUFB serves both as a byte shuffle and as a 16-entry lookup table,
  * which stands in for the per-character table lookups of the scalar code.
  * The method is described in W. Mula and D. Lemire, "Faster Base64 Encoding
- * and Decoding using AVX2 Instructions", ACM TOW 12(3), 2018.
+ * and Decoding using AVX2 Instructions", ACM TOW 12(3), 2018.  The AVX2
+ * kernels do the same work on two 128-bit halves at once.
  *
  * Each kernel handles a prefix of its input and returns how much of it was
  * consumed.  The scalar loops finish the rest and remain the reference for
  * behaviour: padding, characters outside the alphabet and errors are never
- * handled here.  Neither kernel reads outside [in, in + in_len) or writes
- * more than the scalar code would for the consumed prefix.
+ * handled here.  No kernel reads outside [in, in + in_len) or writes more
+ * than the scalar code would for the consumed prefix.
  *
- * SSSE3 is part of x86-64-v2.  A build that does not target it checks the
- * CPU at run time.  GCC and Clang then need a function target attribute to
- * compile the kernels; MSVC accepts the intrinsics as they are.
+ * SSSE3 is part of x86-64-v2 and AVX2 of x86-64-v3.  A build that does not
+ * target them checks the CPU at run time.  GCC and Clang then need a
+ * function target attribute to compile the kernels; MSVC accepts the
+ * intrinsics as they are.
  */
+#  if defined(__GNUC__) || defined(__clang__)
+#    define BASE64_TARGET(features) __attribute__((target(features)))
+#  else
+#    define BASE64_TARGET(features)
+#  endif
+
+#  if defined(__SSSE3__) && defined(__AVX2__)
+     /* Nothing to detect. */
+#  elif defined(_MSC_VER)
+/* __builtin_cpu_supports() is not used with the MSVC runtime, including by
+ * clang-cl, since it needs support from the compiler's runtime library. */
+#    define BASE64_CPU_KNOWN 1
+#    define BASE64_CPU_SSSE3 2
+#    define BASE64_CPU_AVX2 4
+
+BASE64_TARGET("xsave") static int
+base64_detect_cpu(void)
+{
+    int features = BASE64_CPU_KNOWN;
+    int info[4];
+
+    __cpuid(info, 0);
+    int max_leaf = info[0];
+    __cpuid(info, 1);
+    if (info[2] & (1 << 9)) {
+        features |= BASE64_CPU_SSSE3;
+    }
+    /* AVX2 is usable only if the OS saves the YMM registers: OSXSAVE and
+     * AVX in CPUID, then the SSE and AVX state bits in XCR0. */
+    int osxsave_avx = (1 << 27) | (1 << 28);
+    if ((info[2] & osxsave_avx) == osxsave_avx
+        && max_leaf >= 7
+        && (_xgetbv(0) & 6) == 6)
+    {
+        __cpuidex(info, 7, 0);
+        if (info[1] & (1 << 5)) {
+            features |= BASE64_CPU_AVX2;
+        }
+    }
+    return features;
+}
+
+/* 0 until the CPU has been asked, then BASE64_CPU_* flags. */
+static int base64_cpu_features_cache;
+
+static inline int
+base64_cpu_features(void)
+{
+    int features = _Py_atomic_load_int_relaxed(&base64_cpu_features_cache);
+    if (features == 0) {
+        features = base64_detect_cpu();
+        _Py_atomic_store_int_relaxed(&base64_cpu_features_cache, features);
+    }
+    return features;
+}
+#    define BASE64_DETECT_SSSE3() (base64_cpu_features() & BASE64_CPU_SSSE3)
+#    define BASE64_DETECT_AVX2() (base64_cpu_features() & BASE64_CPU_AVX2)
+#  else
+#    define BASE64_DETECT_SSSE3() __builtin_cpu_supports("ssse3")
+#    define BASE64_DETECT_AVX2() __builtin_cpu_supports("avx2")
+#  endif
+
 #  ifdef __SSSE3__
 #    define BASE64_SSSE3_TARGET
 #    define base64_cpu_has_ssse3() 1
 #  else
-#    if defined(__GNUC__) || defined(__clang__)
-#      define BASE64_SSSE3_TARGET __attribute__((target("ssse3")))
-#    else
-#      define BASE64_SSSE3_TARGET
-#    endif
-#    ifdef _MSC_VER
-/* 0 until CPUID has been asked, then 1 if the CPU has SSSE3 and -1 if not.
- * __builtin_cpu_supports() is not used with the MSVC runtime, including by
- * clang-cl, since it needs support from the compiler's runtime library. */
-static int base64_ssse3_state;
-
-static inline int
-base64_cpu_has_ssse3(void)
-{
-    int state = _Py_atomic_load_int_relaxed(&base64_ssse3_state);
-    if (state == 0) {
-        int info[4];
-        __cpuid(info, 1);
-        state = (info[2] & (1 << 9)) ? 1 : -1;      // ECX bit 9: SSSE3
-        _Py_atomic_store_int_relaxed(&base64_ssse3_state, state);
-    }
-    return state > 0;
-}
-#    else
-#      define base64_cpu_has_ssse3() __builtin_cpu_supports("ssse3")
-#    endif
+#    define BASE64_SSSE3_TARGET BASE64_TARGET("ssse3")
+#    define base64_cpu_has_ssse3() BASE64_DETECT_SSSE3()
 #  endif
+#  ifdef __AVX2__
+#    define BASE64_AVX2_TARGET
+#    define base64_cpu_has_avx2() 1
+#  else
+#    define BASE64_AVX2_TARGET BASE64_TARGET("avx2")
+#    define base64_cpu_has_avx2() BASE64_DETECT_AVX2()
+#  endif
+
+/* Constants for one 128-bit vector; the AVX2 kernels use them twice.
+ *
+ * Encoding.  SPREAD puts each group [b0 b1 b2] in a 32-bit lane as
+ * [b1 b0 b2 b1], so that every 6-bit field lies within one 16-bit half of
+ * the lane.  OFFSETS holds the difference between a character and its 6-bit
+ * value; the index is 13 for 0..25 (A-Z), 0 for 26..51 (a-z), 1..10 for
+ * 52..61 (0-9), 11 for 62 and 12 for 63.  The last two entries depend on
+ * the alphabet and are filled in by base64_enc_offsets().
+ */
+#  define BASE64_ENC_SPREAD \
+    1, 0, 2, 1, 4, 3, 5, 4, 7, 6, 8, 7, 10, 9, 11, 10
+#  define BASE64_ENC_OFFSETS \
+    'a' - 26, '0' - 52, '0' - 52, '0' - 52, '0' - 52, '0' - 52, \
+    '0' - 52, '0' - 52, '0' - 52, '0' - 52, '0' - 52, 0, 0, 'A', 0, 0
+/* Decoding.  A character is in the alphabet iff the LUT_LO and LUT_HI
+ * entries selected by its low and high nibbles have no bit in common.
+ * LUT_ROLL holds the difference between a 6-bit value and its character,
+ * indexed by the high nibble; '/' shares its high nibble with '+' and uses
+ * index 1 instead.  PACK reverses the low 3 bytes of each 32-bit lane and
+ * drops the fourth.
+ */
+#  define BASE64_DEC_LUT_LO \
+    0x15, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, \
+    0x11, 0x11, 0x13, 0x1a, 0x1b, 0x1b, 0x1b, 0x1a
+#  define BASE64_DEC_LUT_HI \
+    0x10, 0x10, 0x01, 0x02, 0x04, 0x08, 0x04, 0x08, \
+    0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10
+#  define BASE64_DEC_LUT_ROLL \
+    0, 16, 19, 4, -65, -65, -71, -71, 0, 0, 0, 0, 0, 0, 0, 0
+#  define BASE64_DEC_PACK \
+    2, 1, 0, 6, 5, 4, 10, 9, 8, 14, 13, 12, -1, -1, -1, -1
+
+static inline __m128i
+base64_enc_offsets(const unsigned char *table)
+{
+    int last = (unsigned char)(table[62] - 62)
+               | ((unsigned char)(table[63] - 63) << 8);
+    return _mm_or_si128(_mm_setr_epi8(BASE64_ENC_OFFSETS),
+                        _mm_slli_si128(_mm_cvtsi32_si128(last), 11));
+}
 
 /* Encode groups of 12 bytes into 16 characters.  Every step loads 16
  * bytes, so at least the last 4 bytes of the input are left to the caller.
@@ -196,21 +284,8 @@ BASE64_SSSE3_TARGET static Py_ssize_t
 base64_encode_ssse3(const unsigned char *in, Py_ssize_t in_len,
                     unsigned char *out, const unsigned char *table)
 {
-    /* Put each group [b0 b1 b2] in a 32-bit lane as [b1 b0 b2 b1], so
-     * that every 6-bit field lies within one 16-bit half of the lane. */
-    const __m128i spread = _mm_setr_epi8(
-        1, 0, 2, 1, 4, 3, 5, 4, 7, 6, 8, 7, 10, 9, 11, 10);
-    /* The difference between a character and its 6-bit value.  The index
-     * is 13 for 0..25 (A-Z), 0 for 26..51 (a-z), 1..10 for 52..61 (0-9),
-     * 11 for 62 and 12 for 63.  The last two entries depend on the
-     * alphabet and are filled in below. */
-    const __m128i fixed_offsets = _mm_setr_epi8(
-        'a' - 26, '0' - 52, '0' - 52, '0' - 52, '0' - 52, '0' - 52,
-        '0' - 52, '0' - 52, '0' - 52, '0' - 52, '0' - 52, 0, 0, 'A', 0, 0);
-    int last = (unsigned char)(table[62] - 62)
-               | ((unsigned char)(table[63] - 63) << 8);
-    const __m128i offsets = _mm_or_si128(
-        fixed_offsets, _mm_slli_si128(_mm_cvtsi32_si128(last), 11));
+    const __m128i spread = _mm_setr_epi8(BASE64_ENC_SPREAD);
+    const __m128i offsets = base64_enc_offsets(table);
     Py_ssize_t done = 0;
 
     for (; in_len - done >= 16; done += 12, out += 16) {
@@ -243,22 +318,10 @@ BASE64_SSSE3_TARGET static Py_ssize_t
 base64_decode_ssse3(const unsigned char *in, Py_ssize_t in_len,
                     unsigned char *out)
 {
-    /* A character is in the alphabet iff the entries selected by its low
-     * and high nibbles have no bit in common. */
-    const __m128i lut_lo = _mm_setr_epi8(
-        0x15, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11,
-        0x11, 0x11, 0x13, 0x1a, 0x1b, 0x1b, 0x1b, 0x1a);
-    const __m128i lut_hi = _mm_setr_epi8(
-        0x10, 0x10, 0x01, 0x02, 0x04, 0x08, 0x04, 0x08,
-        0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10);
-    /* The difference between a 6-bit value and its character, indexed by
-     * the high nibble.  '/' shares its high nibble with '+' and uses
-     * index 1 instead. */
-    const __m128i lut_roll = _mm_setr_epi8(
-        0, 16, 19, 4, -65, -65, -71, -71, 0, 0, 0, 0, 0, 0, 0, 0);
-    /* Reverse the low 3 bytes of each 32-bit lane and drop the fourth. */
-    const __m128i pack = _mm_setr_epi8(
-        2, 1, 0, 6, 5, 4, 10, 9, 8, 14, 13, 12, -1, -1, -1, -1);
+    const __m128i lut_lo = _mm_setr_epi8(BASE64_DEC_LUT_LO);
+    const __m128i lut_hi = _mm_setr_epi8(BASE64_DEC_LUT_HI);
+    const __m128i lut_roll = _mm_setr_epi8(BASE64_DEC_LUT_ROLL);
+    const __m128i pack = _mm_setr_epi8(BASE64_DEC_PACK);
     const __m128i nibble = _mm_set1_epi8(0x0f);
     Py_ssize_t done = 0;
 
@@ -286,7 +349,130 @@ base64_decode_ssse3(const unsigned char *in, Py_ssize_t in_len,
     }
     return done;
 }
-#endif /* BASE64_HAVE_SSSE3 */
+
+/* Encode groups of 24 bytes into 32 characters.  Every step loads 28
+ * bytes, so at least the last 4 bytes of the input are left to the caller.
+ * Returns the number of bytes consumed.
+ */
+BASE64_AVX2_TARGET static Py_ssize_t
+base64_encode_avx2(const unsigned char *in, Py_ssize_t in_len,
+                   unsigned char *out, const unsigned char *table)
+{
+    const __m256i spread = _mm256_setr_epi8(BASE64_ENC_SPREAD,
+                                            BASE64_ENC_SPREAD);
+    const __m256i offsets = _mm256_broadcastsi128_si256(
+        base64_enc_offsets(table));
+    Py_ssize_t done = 0;
+
+    for (; in_len - done >= 28; done += 24, out += 32) {
+        /* VPSHUFB cannot move bytes between the two 128-bit halves, so
+         * each half is loaded with the 12 bytes it encodes. */
+        __m128i low = _mm_loadu_si128((const __m128i *)(in + done));
+        __m128i high = _mm_loadu_si128((const __m128i *)(in + done + 12));
+        __m256i x = _mm256_inserti128_si256(_mm256_castsi128_si256(low),
+                                            high, 1);
+        x = _mm256_shuffle_epi8(x, spread);
+        __m256i ac = _mm256_mulhi_epu16(
+            _mm256_and_si256(x, _mm256_set1_epi32(0x0fc0fc00)),
+            _mm256_set1_epi32(0x04000040));
+        __m256i bd = _mm256_mullo_epi16(
+            _mm256_and_si256(x, _mm256_set1_epi32(0x003f03f0)),
+            _mm256_set1_epi32(0x01000010));
+        __m256i v = _mm256_or_si256(ac, bd);
+        __m256i idx = _mm256_subs_epu8(v, _mm256_set1_epi8(51));
+        __m256i upper = _mm256_cmpgt_epi8(_mm256_set1_epi8(26), v);
+        idx = _mm256_or_si256(idx,
+                              _mm256_and_si256(upper, _mm256_set1_epi8(13)));
+        v = _mm256_add_epi8(v, _mm256_shuffle_epi8(offsets, idx));
+        _mm256_storeu_si256((__m256i *)out, v);
+    }
+    return done;
+}
+
+/* Decode blocks of 32 characters into 24 bytes.  Stops before the first
+ * block containing a character outside the alphabet, which is left for the
+ * caller to deal with.  Returns the number of characters consumed.
+ */
+BASE64_AVX2_TARGET static Py_ssize_t
+base64_decode_avx2(const unsigned char *in, Py_ssize_t in_len,
+                   unsigned char *out)
+{
+    const __m256i lut_lo = _mm256_setr_epi8(BASE64_DEC_LUT_LO,
+                                            BASE64_DEC_LUT_LO);
+    const __m256i lut_hi = _mm256_setr_epi8(BASE64_DEC_LUT_HI,
+                                            BASE64_DEC_LUT_HI);
+    const __m256i lut_roll = _mm256_setr_epi8(BASE64_DEC_LUT_ROLL,
+                                              BASE64_DEC_LUT_ROLL);
+    const __m256i pack = _mm256_setr_epi8(BASE64_DEC_PACK, BASE64_DEC_PACK);
+    /* Move the 12 bytes of the high half next to those of the low half. */
+    const __m256i join = _mm256_setr_epi32(0, 1, 2, 4, 5, 6, 3, 7);
+    const __m256i nibble = _mm256_set1_epi8(0x0f);
+    Py_ssize_t done = 0;
+
+    for (; in_len - done >= 32; done += 32, out += 24) {
+        __m256i x = _mm256_loadu_si256((const __m256i *)(in + done));
+        __m256i lo = _mm256_and_si256(x, nibble);
+        __m256i hi = _mm256_and_si256(_mm256_srli_epi32(x, 4), nibble);
+        if (!_mm256_testz_si256(_mm256_shuffle_epi8(lut_lo, lo),
+                                _mm256_shuffle_epi8(lut_hi, hi)))
+        {
+            break;
+        }
+        __m256i slash = _mm256_cmpeq_epi8(x, _mm256_set1_epi8('/'));
+        x = _mm256_add_epi8(
+            x, _mm256_shuffle_epi8(lut_roll, _mm256_add_epi8(hi, slash)));
+        x = _mm256_maddubs_epi16(x, _mm256_set1_epi32(0x01400140));
+        x = _mm256_madd_epi16(x, _mm256_set1_epi32(0x00011000));
+        x = _mm256_shuffle_epi8(x, pack);
+        x = _mm256_permutevar8x32_epi32(x, join);
+        /* Store exactly 24 bytes. */
+        _mm_storeu_si128((__m128i *)out, _mm256_castsi256_si128(x));
+        _mm_storel_epi64((__m128i *)(out + 16),
+                         _mm256_extracti128_si256(x, 1));
+    }
+    return done;
+}
+
+/* Run the widest kernels the CPU supports over a prefix of the input.
+ * Returns the number of bytes consumed, which is 0 for an alphabet the
+ * kernels cannot produce.
+ */
+static inline Py_ssize_t
+base64_encode_simd(const unsigned char *in, Py_ssize_t in_len,
+                   unsigned char *out, const unsigned char *table)
+{
+    if (table != table_b2a_base64
+        && memcmp(table, table_b2a_base64, 62) != 0)
+    {
+        return 0;
+    }
+    Py_ssize_t done = 0;
+    if (in_len >= 28 && base64_cpu_has_avx2()) {
+        done = base64_encode_avx2(in, in_len, out, table);
+    }
+    if (in_len - done >= 16 && base64_cpu_has_ssse3()) {
+        done += base64_encode_ssse3(in + done, in_len - done,
+                                    out + done / 3 * 4, table);
+    }
+    return done;
+}
+
+/* Returns the number of characters consumed. */
+static inline Py_ssize_t
+base64_decode_simd(const unsigned char *in, Py_ssize_t in_len,
+                   unsigned char *out)
+{
+    Py_ssize_t done = 0;
+    if (in_len >= 32 && base64_cpu_has_avx2()) {
+        done = base64_decode_avx2(in, in_len, out);
+    }
+    if (in_len - done >= 16 && base64_cpu_has_ssse3()) {
+        done += base64_decode_ssse3(in + done, in_len - done,
+                                    out + done / 4 * 3);
+    }
+    return done;
+}
+#endif /* BASE64_HAVE_X86_SIMD */
 
 /* Encode multiple complete 3-byte groups.
  * Returns the number of input bytes processed (always a multiple of 3).
@@ -296,13 +482,9 @@ base64_encode_fast(const unsigned char *in, Py_ssize_t in_len,
                    unsigned char *out, const unsigned char *table)
 {
     Py_ssize_t done = 0;
-#ifdef BASE64_HAVE_SSSE3
-    if (in_len >= 16
-        && (table == table_b2a_base64
-            || memcmp(table, table_b2a_base64, 62) == 0)
-        && base64_cpu_has_ssse3())
-    {
-        done = base64_encode_ssse3(in, in_len, out, table);
+#ifdef BASE64_HAVE_X86_SIMD
+    if (in_len >= 16) {
+        done = base64_encode_simd(in, in_len, out, table);
         in += done;
         out += done / 3 * 4;
         in_len -= done;
@@ -352,9 +534,9 @@ base64_decode_fast(const unsigned char *in, Py_ssize_t in_len,
                    unsigned char *out, const unsigned char *table)
 {
     Py_ssize_t done = 0;
-#ifdef BASE64_HAVE_SSSE3
-    if (table == table_a2b_base64 && in_len >= 16 && base64_cpu_has_ssse3()) {
-        done = base64_decode_ssse3(in, in_len, out);
+#ifdef BASE64_HAVE_X86_SIMD
+    if (table == table_a2b_base64 && in_len >= 16) {
+        done = base64_decode_simd(in, in_len, out);
         in += done;
         out += done / 4 * 3;
         in_len -= done;
