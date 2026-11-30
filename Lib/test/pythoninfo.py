@@ -787,6 +787,12 @@ def collect_testinternalcapi(info_add):
 
     call_func(info_add, 'pymem.allocator', _testinternalcapi, 'pymem_getallocatorsname')
 
+    def format_cpu_features(features):
+        return ', '.join(f'{name}={int(has)}'
+                         for name, has in sorted(features.items()))
+    call_func(info_add, 'cpu.features', _testinternalcapi, 'get_cpu_features',
+              formatter=format_cpu_features)
+
     for name in (
         'SIZEOF_PYGC_HEAD',
         'SIZEOF_PYOBJECT',

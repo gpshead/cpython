@@ -3264,6 +3264,43 @@ class TestVersions(unittest.TestCase):
                 self.assertEqual(result, expected)
 
 
+class TestCPUFeatures(unittest.TestCase):
+    # Test Include/internal/pycore_cpu_features.h
+
+    def test_get_cpu_features(self):
+        features = _testinternalcapi.get_cpu_features()
+        self.assertIsInstance(features, dict)
+        self.assertLessEqual(set(features), {'ssse3', 'avx2'})
+        for name, has in features.items():
+            with self.subTest(name=name):
+                self.assertIs(type(has), bool)
+
+    @unittest.skipUnless(sys.platform == 'linux', 'needs /proc/cpuinfo')
+    def test_proc_cpuinfo(self):
+        features = _testinternalcapi.get_cpu_features()
+        if not features:
+            self.skipTest('this build detects no CPU features')
+        flags = set()
+        try:
+            with open('/proc/cpuinfo', encoding='utf-8') as f:
+                for line in f:
+                    key, _, value = line.partition(':')
+                    if key.strip() == 'flags':
+                        flags.update(value.split())
+                        break
+        except OSError as exc:
+            self.skipTest(f'cannot read /proc/cpuinfo: {exc!r}')
+        if not flags:
+            self.skipTest('no flags in /proc/cpuinfo')
+        # A feature that the kernel lists has to be detected.  The opposite
+        # does not hold: the kernel can be told to hide a feature which the
+        # CPU still reports to programs.
+        for name, has in features.items():
+            if name in flags:
+                with self.subTest(name=name):
+                    self.assertTrue(has)
+
+
 class TestCEval(unittest.TestCase):
    def test_ceval_decref(self):
         code = textwrap.dedent("""

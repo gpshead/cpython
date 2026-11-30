@@ -18,6 +18,7 @@
 #include "pycore_code.h"          // _PyCode_GetTLBCFast()
 #include "pycore_compile.h"       // _PyCompile_CodeGen()
 #include "pycore_context.h"       // _PyContext_NewHamtForTests()
+#include "pycore_cpu_features.h"  // _Py_CPU_HAS_AVX2()
 #include "pycore_dict.h"          // PyDictValues
 #include "pycore_fileutils.h"     // _Py_normpath()
 #include "pycore_flowgraph.h"     // _PyCompile_OptimizeCfg()
@@ -2281,6 +2282,38 @@ test_pymem_getallocatorsname(PyObject *self, PyObject *args)
     return PyUnicode_FromString(name);
 }
 
+// Map the name of each CPU feature that this build can use to whether
+// pycore_cpu_features.h says that the CPU has it.
+static PyObject *
+get_cpu_features(PyObject *self, PyObject *Py_UNUSED(args))
+{
+    PyObject *features = PyDict_New();
+    if (features == NULL) {
+        return NULL;
+    }
+#ifdef _Py_CPU_HAS_SSSE3
+    if (PyDict_SetItemString(features, "ssse3",
+                             _Py_CPU_HAS_SSSE3() ? Py_True : Py_False) < 0)
+    {
+        goto error;
+    }
+#endif
+#ifdef _Py_CPU_HAS_AVX2
+    if (PyDict_SetItemString(features, "avx2",
+                             _Py_CPU_HAS_AVX2() ? Py_True : Py_False) < 0)
+    {
+        goto error;
+    }
+#endif
+    return features;
+
+#if defined(_Py_CPU_HAS_SSSE3) || defined(_Py_CPU_HAS_AVX2)
+error:
+    Py_DECREF(features);
+    return NULL;
+#endif
+}
+
 static PyObject *
 get_object_dict_values(PyObject *self, PyObject *obj)
 {
@@ -3553,6 +3586,7 @@ static PyMethodDef module_functions[] = {
     {"check_pyobject_uninitialized_is_freed",
                               check_pyobject_uninitialized_is_freed, METH_NOARGS},
     {"pymem_getallocatorsname", test_pymem_getallocatorsname, METH_NOARGS},
+    {"get_cpu_features", get_cpu_features, METH_NOARGS},
     {"get_object_dict_values", get_object_dict_values, METH_O},
     {"hamt", new_hamt, METH_NOARGS},
     {"dict_getitem_knownhash",  dict_getitem_knownhash,          METH_VARARGS},
